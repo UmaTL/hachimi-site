@@ -75,7 +75,7 @@ const vitePressConfig: UserConfig = {
       { icon: 'discord', link: 'https://discord.gg/YjBgmuqqYr' }
     ],
     notice: {
-      message: 'Android will become a locked-down platform in September 2026. This will affect Hachimi Edge. <a href="https://keepandroidopen.org">See how you can help</a>.'
+      message: 'Android will become a locked-down platform in January 2027. This will affect Hachimi Edge. <a href="https://keepandroidopen.org">See how you can help</a>.'
     }
   },
   locales: {
