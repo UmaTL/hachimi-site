@@ -92,4 +92,9 @@ If you're uncomfortable with this or run into issues, it's safe to delete the co
 
 **KomoeGame**: Click on the settings icon -> Resources -> Locate Game Files
 
-**Android**: Not accessible normally, but some data is stored at Android/media/jp.co.cygames.umamusume (might differ with phone brand). For the full access, you need to have the game patched with ReVanced's `"Export internal data documents provider"` patch and use a file explorer with a document provider selector to open it or be rooted and access `/data/data/jp.co.cygames.umamusume/files`. (The tutorials on how to do these are out of scope for the project, so use Google.)
+**Android**:
+
+- **Default Hachimi folder:** `Android/media/jp.co.cygames.umamusume/hachimi` in your phone's internal storage (the exact path name may vary by phone brand).
+- **Internal files directory:** `/data/data/jp.co.cygames.umamusume/files` (Hachimi are located in `files/hachimi` when **Use internal files directory** is enabled in UmaPatcher Edge).
+  - **Without root:** Keep **Export internal data provider** enabled on in UmaPatcher Edge settings (on by default) when patching. Then open the game's folder in a file manager that supports document providers, such as [MiXplorer](https://mixplorer.com/) or [Material Files](https://github.com/zhanghai/MaterialFiles).
+  - **With root:** Open `/data/data/jp.co.cygames.umamusume/files` directly with a root file manager.
