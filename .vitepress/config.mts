@@ -38,6 +38,10 @@ const commonSidebarConfig: VitePressSidebarOptions = {
     'plugins',
     'installation.md',
     'development.md',
+    'config-and-gui.md',
+    'il2cpp-and-hooking.md',
+    'android-dex.md',
+    'api-reference.md',
 
     'translation-guide',
     'welcome.md',

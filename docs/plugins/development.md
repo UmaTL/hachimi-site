@@ -1,38 +1,77 @@
-# Plugin development guide
+# Plugin development
 
-This guide will help you create plugins for Hachimi Edge. Plugins are dynamic libraries that extend Hachimi's functionality through a well-defined C-compatible API.
+**API Version:** `3` | **Game Version:** Umamusume JP only | **Targets:** Windows (`x86_64` `.dll`), Android (`aarch64` `.so`)
 
-## Language choice
+A Hachimi Edge plugin is a compiled shared library (`.dll` on Windows, `.so` on Android) that Hachimi loads into the game at startup. Plugins extend Hachimi without rebuilding it.
 
-Plugins can be written in **any language** that can produce a C-compatible dynamic library (`.so` on Android, `.dll` on Windows). This includes:
+Using Hachimi's plugin API, your plugin can:
 
-- **Rust** (recommended — examples in this guide use Rust)
-- **C/C++**
-- **Zig**
-- **Go** (with cgo)
-- **Any other language with C FFI support**
-- **Assembly** (If you are a masochist)
+- Intercept and change game functions (**hooking**).
+- Read or modify Unity classes, methods, fields, and objects at runtime (**IL2CPP**).
+- Add buttons, settings panels, floating windows, and toast notifications to Hachimi's overlay (**GUI**).
+- Write messages to Hachimi's log and look up Hachimi or game folder paths.
+- Run Java or Kotlin code on Android (**DEX**).
 
-This guide uses **Rust** for examples because Hachimi itself is written in Rust.
-However, the API is C-compatible, so you can use any language you prefer. Just ensure your `hachimi_init` or `hachimi_init_v3` function is exported with C calling convention.
+::: info JP version only
+This plugin development documentation is for the **Japanese (JP) version of Umamusume** only. Examples, Unity `2022.3.62f2` references, IL2CPP assemblies, and Hachimi Edge plugin API v3 builds target the JP client. Global and other regional clients are not covered here.
+:::
+
+::: warning API v2 and older
+Only **Plugin API v3** (`hachimi_init_v3` and `hachimi_get_api`) is documented here. Documentation for API v2 (`hachimi_init` and `Vtable`) and older versions is no longer supported. See [Migrating from API v2 to v3](api-reference#migrating-from-api-v2-to-v3) to update existing plugins.
+:::
+
+::: danger Security
+Plugins run inside the game process with the game's OS permissions, including Administrator permissions on Windows. Do not ship code that reads credentials, tampers with other players, or leaves hooks attached to freed memory.
+:::
+
+## Supported languages
+
+Rust is recommended and used in all examples below because Hachimi itself is written in Rust. C, C++, Zig, or any other language that compiles to a shared library with a C-ABI `hachimi_init_v3` export also works. Interpreted languages (such as Python, Lua, or JavaScript) cannot be loaded directly unless you embed their runtime inside a compiled shared library.
 
 ## Prerequisites
 
-Before you start, you should have:
+Before writing a plugin, have these ready:
 
-- Experience with your chosen programming language.
-- Familiarity with the game's structure.
-- Development toolchain installed for your target platform.
+- **Rust stable toolchain** (Rust 1.77 or newer for `c"..."` literals, edition 2021):
+  - Follow the official [Install Rust guide](https://www.rust-lang.org/tools/install) (covers both Windows and Linux via `rustup`).
+  - On Windows, also install the MSVC C++ Build Tools listed in the [Rustup Windows MSVC prerequisites](https://rust-lang.github.io/rustup/installation/windows-msvc.html).
+  - Verify with `rustc --version` and keep up to date with `rustup update stable`.
+- A target toolchain installed for Windows (`x86_64`), Android (`aarch64`), or both.
+- If you plan to hook game methods (such as `umamusume.dll` / `Gallop.*`), a game dump produced by Il2CppDumper (`dump.cs`). For Unity engine hooks (`UnityEngine.*`), you can also read [UnityCsReference (`2022.3.62f2`)](https://github.com/Unity-Technologies/UnityCsReference/tree/2022.3.62f2) and [libil2cpp-archive (`2022.3.62`)](https://github.com/js6pak/libil2cpp-archive/tree/2022.3.62) (see [Reading Unity `2022.3.62f2` and `libil2cpp` source](il2cpp-and-hooking#unity-2022362f2-and-libil2cpp-source-references)).
 
-::: warning
-Do not to make a malicious plugin that steals data or harms other players.
+## Plugin lifecycle
+
+### API v3 initialization
+
+When Hachimi loads your plugin, it looks for one exported C function named `hachimi_init_v3` and calls it with two arguments:
+
+- `get_api`: a lookup function. Pass a host function's name (such as `"log"`) to receive its pointer, or `null` if that host build does not support it.
+- `version`: the host API version (`3`).
+
+Because you ask for functions by name, your plugin only needs to declare the functions it calls. If an optional function returns `null` on an older host build, your plugin can skip that feature instead of crashing.
+
+### Startup order
+
+Hachimi opens your plugin file early during launch, then waits until IL2CPP and the GUI subsystem are ready before calling `hachimi_init_v3`.
+
+| Stage | When it runs | What happens |
+| :--- | :--- | :--- |
+| 1. Plugin load | `DllMain` (`DLL_PROCESS_ATTACH`) on Windows, or `JNI_OnLoad` on Android | Hachimi loads config and opens each plugin with `LoadLibraryW` or `dlopen`. If no init symbol (`hachimi_init_v3`) is found, Android calls `dlclose` and Windows logs a warning and skips it. |
+| 2. Runtime hookup | After `GameAssembly.dll` or `libil2cpp.so` and Criware load | Hachimi runs `il2cpp::symbols::init()`, installs its own IL2CPP hooks, runs `GameSystem::on_game_initialized()`, and starts the GUI (unless `disable_gui` is `true`). |
+| 3. Plugin init | End of `Hachimi::on_hooking_finished()` | Hachimi calls `hachimi_init_v3`. IL2CPP and GUI registration are both ready here. Returning `InitResult::Error` logs `Plugin init failed` and leaves the plugin loaded. |
+| 4. Runtime loop | Every frame and game event | Menu, section, and window callbacks run on the graphics thread. Hooked IL2CPP methods run on Unity's calling thread. Present callbacks run on Windows DXGI `Present`. |
+
+::: info `hachimi_register_on_game_initialized` timing
+`GameSystem::on_game_initialized()` already runs during Stage 2 before `hachimi_init_v3`. Callbacks registered with [`hachimi_register_on_game_initialized`](api-reference#hachimiregisterongameinitialized) run only if `GameSystem::InitializeGame` finishes again later (such as after a soft restart when `ui_scale != 1.0`). Install your initial IL2CPP hooks directly inside `hachimi_init_v3`.
 :::
 
-## Plugin structure
+## Create your first plugin
 
-### Entry point
+Build a working plugin from scratch that logs a startup message, adds a **Say Hello** button to Hachimi's menu, and shows a toast notification when clicked.
 
-Every plugin must export a `hachimi_init` or `hachimi_init_v3` function. Create a `Cargo.toml`:
+### 1. Create the Rust project
+
+Run `cargo new --lib hachimi_myplugin`, then edit `Cargo.toml` and set `crate-type = ["cdylib", "rlib"]`. `cdylib` compiles the native `.dll` (Windows) or `.so` (Android) that Hachimi loads, while `rlib` lets Cargo run Rust integration tests and doctests.
 
 ```toml
 [package]
@@ -41,62 +80,91 @@ version = "0.1.0"
 edition = "2021"
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
-[dependencies]
+[profile.release]
+opt-level = 3
+strip = true
+lto = "fat"
+codegen-units = 1
 ```
 
-Then in `src/lib.rs`:
+::: tip Why start the name with `hachimi_`?
+On Android, Cargo automatically adds `lib` to the front of your crate name, so `hachimi_myplugin` builds as `libhachimi_myplugin.so`. By default (when `load_libraries` in `config.json` is empty), Hachimi automatically loads every `.so` file in the game's native folder whose name starts with `libhachimi_`. On Windows, the same crate builds as `hachimi_myplugin.dll`.
+:::
+
+### 2. Declare the C-compatible types
+
+Open `src/lib.rs`, delete the starter `add` test function that Cargo generated, and paste Steps 2, 3, and 4 in order into that same file.
+
+If you are new to Rust, these six patterns appear throughout the examples below:
+
+- **`*const T` and `*mut T` (raw pointers):** memory addresses passed across C boundaries. `*const` is read-only, `*mut` is writable, and `*mut c_void` points to any C or C# object.
+- **`c"text".as_ptr()`:** creates a null-terminated C string at compile time and returns its `*const c_char` address.
+- **`unsafe { ... }`:** Rust requires an `unsafe` block whenever you call a C/Hachimi function pointer or read a raw pointer, because the Rust compiler cannot verify external code.
+- **`Option<T>` and `let Some(x) = ... else { ... };`:** represents a value that may be present (`Some(x)`) or missing (`None`), returning early if missing instead of crashing.
+- **`OnceLock<T>`:** a write-once global variable. You store your resolved `Api` struct in it once during startup, then any thread can read it safely with `.get()`.
+- **`Mutex<T>` and `AtomicBool`:** thread-safe globals for values shared between Hachimi's GUI thread and Unity's game threads.
+
+Start `src/lib.rs` with the shared types Hachimi expects. `#[repr(i32)]` forces Rust to store `InitResult` as a standard 32-bit C integer (`0` for error, `1` for success), and `extern "C"` selects the C calling convention.
 
 ```rust
-use std::ffi::{c_char, c_void};
-
-#[repr(C)]
-pub struct Vtable {
-    // Function pointers (see API Reference below)
-}
+use std::{
+    ffi::{c_char, c_void, CStr},
+    mem, ptr,
+    sync::OnceLock,
+};
 
 #[repr(i32)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum InitResult {
     Error = 0,
     Ok = 1,
 }
 
-static mut VTABLE: Option<&'static Vtable> = None;
+pub type HachimiGetApiFn = extern "C" fn(name: *const c_char) -> *mut c_void;
+pub type GuiMenuCallback = extern "C" fn(userdata: *mut c_void);
+```
 
-#[no_mangle]
-pub extern "C" fn hachimi_init(vtable: *const Vtable, version: i32) -> InitResult {
-    if vtable.is_null() {
-        return InitResult::Error;
+### 3. Look up and store host functions
+
+Define an `Api` struct holding only the three host functions you need, and store it in a `OnceLock`. Because `get_api` returns an untyped `*mut c_void`, `resolve_api` checks for `null` and uses `mem::transmute_copy` to convert that raw address into the matching Rust function pointer type.
+
+```rust
+struct Api {
+    log: unsafe extern "C" fn(level: i32, target: *const c_char, message: *const c_char),
+    gui_register_menu_item: unsafe extern "C" fn(
+        label: *const c_char,
+        callback: Option<GuiMenuCallback>,
+        userdata: *mut c_void,
+    ) -> bool,
+    gui_show_notification: unsafe extern "C" fn(message: *const c_char) -> bool,
+}
+
+static API: OnceLock<Api> = OnceLock::new();
+
+unsafe fn resolve_api<T: Copy>(get_api: HachimiGetApiFn, name: &CStr) -> Option<T> {
+    let ptr = get_api(name.as_ptr());
+    if ptr.is_null() {
+        return None;
     }
-    if version < 2 {
-        return InitResult::Error;
-    }
-
-    unsafe {
-        VTABLE = Some(&*vtable);
-    }
-
-    // Initialize your plugin here
-
-    InitResult::Ok
+    Some(mem::transmute_copy(&ptr))
 }
 ```
 
-**Current API Version: 3** <!-- markdownlint-disable-line MD036 -->
+### 4. Export `hachimi_init_v3` and add a button
 
-### Initialization (api v3+)
-
-In addition to the vtable-based `hachimi_init` entry point examples,
-API version 3 introduces an alternative initialization mode: the
-`hachimi_init_v3` export. In this mode the host does **not** hand you a `Vtable`
-pointer. Instead it hands you a `hachimi_get_api` function that resolves
-individual API entry points by name at runtime.
+Add `#[no_mangle]` so the compiler keeps the exact export name `hachimi_init_v3` in the compiled plugin. Check `version < 3`, resolve the symbols, save them in `API`, and register the button.
 
 ```rust
-use std::ffi::{c_char, c_void, CString};
-
-pub type HachimiGetApiFn = extern "C" fn(name: *const c_char) -> *mut c_void;
+extern "C" fn on_ping_clicked(_userdata: *mut c_void) {
+    if let Some(api) = API.get() {
+        unsafe {
+            (api.gui_show_notification)(c"Hello from hachimi_myplugin".as_ptr());
+            (api.log)(3, c"MyPlugin".as_ptr(), c"Menu button clicked".as_ptr());
+        }
+    }
+}
 
 #[no_mangle]
 pub extern "C" fn hachimi_init_v3(get_api: HachimiGetApiFn, version: i32) -> InitResult {
@@ -104,1313 +172,365 @@ pub extern "C" fn hachimi_init_v3(get_api: HachimiGetApiFn, version: i32) -> Ini
         return InitResult::Error;
     }
 
-    unsafe {
-        // Resolve only the symbols you actually need. Unknown names return null.
-        let log_name = CString::new("log").unwrap();
-        let log_ptr = get_api(log_name.as_ptr());
-        if log_ptr.is_null() {
+    let api = unsafe {
+        let Some(log) = resolve_api(get_api, c"log") else {
             return InitResult::Error;
+        };
+        let Some(gui_register_menu_item) = resolve_api(get_api, c"gui_register_menu_item") else {
+            return InitResult::Error;
+        };
+        let Some(gui_show_notification) = resolve_api(get_api, c"gui_show_notification") else {
+            return InitResult::Error;
+        };
+        Api {
+            log,
+            gui_register_menu_item,
+            gui_show_notification,
         }
-        // Store log_ptr somewhere accessible, typically a static.
-    }
-
-    InitResult::Ok
-}
-```
-
-The accepted symbol names match the field names of the `Vtable` struct used by
-the v2 init path (e.g. `"hachimi_instance"`, `"interceptor_hook"`,
-`"gui_ui_combo_menu"`, `"hachimi_get_data_path"`). Requesting an unknown name
-returns a null pointer, which lets you probe for optional features without
-aborting initialization.
-
-::: tip
-Use the v2 `hachimi_init` export if you want a single typed struct. Use
-`hachimi_init_v3` if you want to opt into new symbols lazily and stay forward
-compatible with future API additions without re-declaring the entire `Vtable`.
-:::
-
-### The vtable
-
-The vtable is a structure containing function pointers to Hachimi's API. You receive it in `hachimi_init` and should store it for use throughout your plugin.
-
-### Initialization (api v2)
-
-```rust
-#[no_mangle]
-pub extern "C" fn hachimi_init(vtable: *const Vtable, version: i32) -> InitResult {
-    if vtable.is_null() {
-        return InitResult::Error;
-    }
-    if version < 2 {
-        // API version too old
-        return InitResult::Error;
-    }
-
-    // Store vtable safely
-    unsafe {
-        VTABLE = Some(&*vtable);
-    }
-
-    InitResult::Ok
-}
-```
-
-## API reference
-
-### Hachimi instance
-
-```rust
-use std::ffi::c_void;
-
-unsafe fn get_hachimi_and_interceptor() -> (*const c_void, *const c_void) {
-    let vtable = VTABLE.unwrap();
-    let hachimi = (vtable.hachimi_instance)();
-    let interceptor = (vtable.hachimi_get_interceptor)(hachimi);
-    (hachimi, interceptor)
-}
-```
-
-### Interceptor (function hooking)
-
-The interceptor allows you to hook and modify game functions:
-
-```rust
-use std::ffi::c_void;
-
-unsafe fn hook_function(
-    interceptor: *const c_void,
-    original_addr: *mut c_void,
-    hook_addr: *mut c_void
-) -> *mut c_void {
-    let vtable = VTABLE.unwrap();
-    (vtable.interceptor_hook)(interceptor, original_addr, hook_addr)
-}
-
-unsafe fn hook_vtable_entry(
-    interceptor: *const c_void,
-    vtable_ptr: *mut *mut c_void,
-    index: usize,
-    hook_addr: *mut c_void
-) -> *mut c_void {
-    let vtable = VTABLE.unwrap();
-    (vtable.interceptor_hook_vtable)(interceptor, vtable_ptr, index, hook_addr)
-}
-
-unsafe fn get_trampoline(
-    interceptor: *const c_void,
-    hook_addr: *mut c_void
-) -> *mut c_void {
-    let vtable = VTABLE.unwrap();
-    (vtable.interceptor_get_trampoline_addr)(interceptor, hook_addr)
-}
-
-unsafe fn unhook_function(
-    interceptor: *const c_void,
-    hook_addr: *mut c_void
-) -> *mut c_void {
-    let vtable = VTABLE.unwrap();
-    (vtable.interceptor_unhook)(interceptor, hook_addr)
-}
-```
-
-### IL2CPP functions
-
-Access Unity's IL2CPP runtime:
-
-```rust
-use std::ffi::{c_char, c_void, CStr, CString};
-
-unsafe fn resolve_il2cpp_symbol(name: &str) -> *mut c_void {
-    let vtable = VTABLE.unwrap();
-    let name_cstr = CString::new(name).unwrap();
-    (vtable.il2cpp_resolve_symbol)(name_cstr.as_ptr())
-}
-
-unsafe fn resolve_il2cpp_icall(name: &str) -> *mut c_void {
-    let vtable = VTABLE.unwrap();
-    let name_cstr = CString::new(name).unwrap();
-    (vtable.il2cpp_resolve_icall)(name_cstr.as_ptr())
-}
-
-unsafe fn get_assembly_image(name: &str) -> *const c_void {
-    let vtable = VTABLE.unwrap();
-    let name_cstr = CString::new(name).unwrap();
-    (vtable.il2cpp_get_assembly_image)(name_cstr.as_ptr())
-}
-
-unsafe fn get_class(
-    image: *const c_void,
-    namespace: &str,
-    class_name: &str
-) -> *mut c_void {
-    let vtable = VTABLE.unwrap();
-    let ns_cstr = CString::new(namespace).unwrap();
-    let class_cstr = CString::new(class_name).unwrap();
-    (vtable.il2cpp_get_class)(image, ns_cstr.as_ptr(), class_cstr.as_ptr())
-}
-
-unsafe fn get_method(
-    klass: *mut c_void,
-    method_name: &str,
-    arg_count: i32
-) -> *const c_void {
-    let vtable = VTABLE.unwrap();
-    let method_cstr = CString::new(method_name).unwrap();
-    (vtable.il2cpp_get_method)(klass, method_cstr.as_ptr(), arg_count)
-}
-
-unsafe fn get_methods(klass: *mut c_void) -> impl Iterator<Item = *const c_void> {
-    let mut iter: *mut c_void = std::ptr::null_mut();
-
-    std::iter::from_fn(move || {
-        let vtable = VTABLE.unwrap();
-        let method = (vtable.il2cpp_class_get_methods)(klass, &mut iter);
-
-        if method.is_null() {
-            None
-        } else {
-            Some(method)
-        }
-    })
-}
-
-unsafe fn get_method_addr(
-    klass: *mut c_void,
-    method_name: &str,
-    arg_count: i32
-) -> *mut c_void {
-    let vtable = VTABLE.unwrap();
-    let method_cstr = CString::new(method_name).unwrap();
-    (vtable.il2cpp_get_method_addr)(klass, method_cstr.as_ptr(), arg_count)
-}
-
-unsafe fn object_new(klass: *const c_void) -> *mut c_void {
-    let vtable = VTABLE.unwrap();
-    (vtable.il2cpp_object_new)(klass)
-}
-
-unsafe fn get_field(klass: *mut c_void, field_name: &str) -> *mut c_void {
-    let vtable = VTABLE.unwrap();
-    let field_cstr = CString::new(field_name).unwrap();
-    (vtable.il2cpp_get_field_from_name)(klass, field_cstr.as_ptr())
-}
-
-unsafe fn get_field_value<T>(
-    object: *mut c_void,
-    field: *mut c_void,
-    out_value: *mut T
-) {
-    let vtable = VTABLE.unwrap();
-    (vtable.il2cpp_get_field_value)(object, field, out_value as *mut c_void);
-}
-
-unsafe fn set_field_value<T>(
-    object: *mut c_void,
-    field: *mut c_void,
-    value: *const T
-) {
-    let vtable = VTABLE.unwrap();
-    (vtable.il2cpp_set_field_value)(object, field, value as *const c_void);
-}
-
-unsafe fn unbox(object: *mut c_void) -> *mut c_void {
-    let vtable = VTABLE.unwrap();
-    (vtable.il2cpp_unbox)(object)
-}
-
-unsafe fn get_main_thread() -> *mut c_void {
-    let vtable = VTABLE.unwrap();
-    (vtable.il2cpp_get_main_thread)()
-}
-
-unsafe fn create_array(element_class: *mut c_void, length: usize) -> *mut c_void {
-    let vtable = VTABLE.unwrap();
-    (vtable.il2cpp_create_array)(element_class, length)
-}
-
-unsafe fn get_singleton_instance(klass: *mut c_void) -> *mut c_void {
-    let vtable = VTABLE.unwrap();
-    (vtable.il2cpp_get_singleton_like_instance)(klass)
-}
-
-unsafe fn get_method_overload(
-    klass: *mut c_void,
-    method_name: &str,
-    param_types: &[i32] // Il2CppTypeEnum values
-) -> *const c_void {
-    let vtable = VTABLE.unwrap();
-    let method_cstr = CString::new(method_name).unwrap();
-    (vtable.il2cpp_get_method_overload)(
-        klass,
-        method_cstr.as_ptr(),
-        param_types.as_ptr() as *const c_void,
-        param_types.len()
-    )
-}
-
-unsafe fn get_method_overload_addr(
-    klass: *mut c_void,
-    method_name: &str,
-    param_types: &[i32]
-) -> *mut c_void {
-    let vtable = VTABLE.unwrap();
-    let method_cstr = CString::new(method_name).unwrap();
-    (vtable.il2cpp_get_method_overload_addr)(
-        klass,
-        method_cstr.as_ptr(),
-        param_types.as_ptr() as *const c_void,
-        param_types.len()
-    )
-}
-
-unsafe fn get_method_cached(
-    klass: *mut c_void,
-    method_name: &str,
-    arg_count: i32
-) -> *const c_void {
-    let vtable = VTABLE.unwrap();
-    let method_cstr = CString::new(method_name).unwrap();
-    (vtable.il2cpp_get_method_cached)(klass, method_cstr.as_ptr(), arg_count)
-}
-
-unsafe fn get_method_addr_cached(
-    klass: *mut c_void,
-    method_name: &str,
-    arg_count: i32
-) -> *mut c_void {
-    let vtable = VTABLE.unwrap();
-    let method_cstr = CString::new(method_name).unwrap();
-    (vtable.il2cpp_get_method_addr_cached)(klass, method_cstr.as_ptr(), arg_count)
-}
-
-unsafe fn find_nested_class(parent: *mut c_void, name: &str) -> *mut c_void {
-    let vtable = VTABLE.unwrap();
-    let name_cstr = CString::new(name).unwrap();
-    (vtable.il2cpp_find_nested_class)(parent, name_cstr.as_ptr())
-}
-
-unsafe fn get_static_field_value<T>(field: *mut c_void, out_value: *mut T) {
-    let vtable = VTABLE.unwrap();
-    (vtable.il2cpp_get_static_field_value)(field, out_value as *mut c_void);
-}
-
-unsafe fn set_static_field_value<T>(field: *mut c_void, value: *const T) {
-    let vtable = VTABLE.unwrap();
-    (vtable.il2cpp_set_static_field_value)(field, value as *const c_void);
-}
-
-unsafe fn runtime_object_init(object: *mut c_void) {
-    let vtable = VTABLE.unwrap();
-    (vtable.il2cpp_runtime_object_init)(object);
-}
-
-unsafe fn string_new(text: &str) -> *mut c_void {
-    let vtable = VTABLE.unwrap();
-    let text_cstr = CString::new(text).unwrap();
-    (vtable.il2cpp_string_new)(text_cstr.as_ptr())
-}
-
-unsafe fn string_chars(s: *mut c_void) -> *mut u16 {
-    let vtable = VTABLE.unwrap();
-    (vtable.il2cpp_string_chars)(s)
-}
-
-unsafe fn string_length(s: *mut c_void) -> i32 {
-    let vtable = VTABLE.unwrap();
-    (vtable.il2cpp_string_length)(s)
-}
-
-unsafe fn get_attached_threads(out_size: &mut usize) -> *mut *mut c_void {
-    let vtable = VTABLE.unwrap();
-    (vtable.il2cpp_get_attached_threads)(out_size as *mut usize)
-}
-
-unsafe fn schedule_on_thread(thread: *mut c_void, callback: unsafe extern "C" fn()) {
-    let vtable = VTABLE.unwrap();
-    (vtable.il2cpp_schedule_on_thread)(thread, callback);
-}
-
-```
-
-### Logging
-
-```rust
-use std::ffi::CString;
-
-// Log levels: 1=Error, 2=Warn, 3=Info, 4=Debug, 5=Trace
-unsafe fn log(level: i32, tag: &str, message: &str) {
-    let vtable = VTABLE.unwrap();
-    let tag_cstr = CString::new(tag).unwrap();
-    let msg_cstr = CString::new(message).unwrap();
-    (vtable.log)(level, tag_cstr.as_ptr(), msg_cstr.as_ptr());
-}
-
-// Helper functions
-unsafe fn log_info(tag: &str, message: &str) {
-    log(3, tag, message);
-}
-
-unsafe fn log_error(tag: &str, message: &str) {
-    log(1, tag, message);
-}
-
-unsafe fn log_warn(tag: &str, message: &str) {
-    log(2, tag, message);
-}
-```
-
-### Gui integration
-
-#### Menu items
-
-```rust
-use std::ffi::{c_char, c_void, CString};
-
-// Load a PNG icon
-const ICON_BYTES: &[u8] = include_bytes!("../icon.png");
-
-// Callback type
-type MenuCallback = extern "C" fn(userdata: *mut c_void);
-
-extern "C" fn my_menu_callback(_userdata: *mut c_void) {
-    unsafe {
-        log_info("MyPlugin", "Menu item clicked!");
-    }
-}
-
-unsafe fn register_menu_item(name: &str, callback: MenuCallback) -> bool {
-    let vtable = VTABLE.unwrap();
-    let name_cstr = CString::new(name).unwrap();
-    (vtable.gui_register_menu_item)(
-        name_cstr.as_ptr(),
-        Some(callback),
-        std::ptr::null_mut()
-    )
-}
-
-unsafe fn register_menu_item_with_icon(
-    name: &str,
-    icon_data: &[u8],
-    callback: MenuCallback
-) -> bool {
-    let vtable = VTABLE.unwrap();
-    let name_cstr = CString::new(name).unwrap();
-    if !(vtable.gui_register_menu_item)(
-        name_cstr.as_ptr(),
-        Some(callback),
-        std::ptr::null_mut()
-    ) {
-        return false;
-    }
-    (vtable.gui_register_menu_item_icon)(
-        name_cstr.as_ptr(),
-        std::ptr::null(),
-        icon_data.as_ptr(),
-        icon_data.len()
-    )
-}
-
-// Usage:
-// register_menu_item_with_icon("My Plugin", ICON_BYTES, my_menu_callback);
-```
-
-#### Menu sections
-
-```rust
-type MenuSectionCallback = extern "C" fn(ui: *mut c_void, userdata: *mut c_void);
-
-extern "C" fn my_section_callback(ui: *mut c_void, _userdata: *mut c_void) {
-    unsafe {
-        let vtable = VTABLE.unwrap();
-
-        // Build your UI
-        let heading = CString::new("My Plugin Settings").unwrap();
-        (vtable.gui_ui_heading)(ui, heading.as_ptr());
-
-        (vtable.gui_ui_separator)(ui);
-
-        // Add widgets...
-    }
-}
-
-unsafe fn register_menu_section(callback: MenuSectionCallback) -> bool {
-    let vtable = VTABLE.unwrap();
-    (vtable.gui_register_menu_section)(Some(callback), std::ptr::null_mut())
-}
-
-unsafe fn register_menu_section_with_icon(
-    title: &str,
-    icon_data: &[u8],
-    callback: MenuSectionCallback
-) -> bool {
-    let vtable = VTABLE.unwrap();
-    let title_cstr = CString::new(title).unwrap();
-    (vtable.gui_register_menu_section_with_icon)(
-        title_cstr.as_ptr(),
-        std::ptr::null(),
-        icon_data.as_ptr(),
-        icon_data.len(),
-        Some(callback),
-        std::ptr::null_mut()
-    )
-}
-
-// Usage:
-// register_menu_section_with_icon("My Settings", ICON_BYTES, my_section_callback);
-```
-
-#### Ui widgets
-
-Available UI functions for building your GUI:
-
-```rust
-use std::ffi::CString;
-
-unsafe fn ui_heading(ui: *mut c_void, text: &str) {
-    let vtable = VTABLE.unwrap();
-    let text_cstr = CString::new(text).unwrap();
-    (vtable.gui_ui_heading)(ui, text_cstr.as_ptr());
-}
-
-unsafe fn ui_label(ui: *mut c_void, text: &str) {
-    let vtable = VTABLE.unwrap();
-    let text_cstr = CString::new(text).unwrap();
-    (vtable.gui_ui_label)(ui, text_cstr.as_ptr());
-}
-
-unsafe fn ui_small(ui: *mut c_void, text: &str) {
-    let vtable = VTABLE.unwrap();
-    let text_cstr = CString::new(text).unwrap();
-    (vtable.gui_ui_small)(ui, text_cstr.as_ptr());
-}
-
-unsafe fn ui_colored_label(ui: *mut c_void, r: u8, g: u8, b: u8, a: u8, text: &str) {
-    let vtable = VTABLE.unwrap();
-    let text_cstr = CString::new(text).unwrap();
-    (vtable.gui_ui_colored_label)(ui, r, g, b, a, text_cstr.as_ptr());
-}
-
-unsafe fn ui_separator(ui: *mut c_void) {
-    let vtable = VTABLE.unwrap();
-    (vtable.gui_ui_separator)(ui);
-}
-
-unsafe fn ui_button(ui: *mut c_void, text: &str) -> bool {
-    let vtable = VTABLE.unwrap();
-    let text_cstr = CString::new(text).unwrap();
-    (vtable.gui_ui_button)(ui, text_cstr.as_ptr())
-}
-
-unsafe fn ui_small_button(ui: *mut c_void, text: &str) -> bool {
-    let vtable = VTABLE.unwrap();
-    let text_cstr = CString::new(text).unwrap();
-    (vtable.gui_ui_small_button)(ui, text_cstr.as_ptr())
-}
-
-unsafe fn ui_checkbox(ui: *mut c_void, label: &str, value: &mut bool) -> bool {
-    let vtable = VTABLE.unwrap();
-    let label_cstr = CString::new(label).unwrap();
-    (vtable.gui_ui_checkbox)(ui, label_cstr.as_ptr(), value as *mut bool)
-}
-
-unsafe fn ui_text_edit(ui: *mut c_void, buffer: &mut [u8]) -> bool {
-    let vtable = VTABLE.unwrap();
-    (vtable.gui_ui_text_edit_singleline)(
-        ui,
-        buffer.as_mut_ptr() as *mut c_char,
-        buffer.len()
-    )
-}
-
-unsafe fn ui_horizontal(
-    ui: *mut c_void,
-    callback: Option<extern "C" fn(*mut c_void, *mut c_void)>,
-    userdata: *mut c_void
-) -> bool {
-    let vtable = VTABLE.unwrap();
-    (vtable.gui_ui_horizontal)(ui, callback, userdata)
-}
-
-unsafe fn ui_grid(
-    ui: *mut c_void,
-    id: &str,
-    columns: usize,
-    spacing_x: f32,
-    spacing_y: f32,
-    callback: Option<extern "C" fn(*mut c_void, *mut c_void)>,
-    userdata: *mut c_void
-) -> bool {
-    let vtable = VTABLE.unwrap();
-    let id_cstr = CString::new(id).unwrap();
-    (vtable.gui_ui_grid)(
-        ui,
-        id_cstr.as_ptr(),
-        columns,
-        spacing_x,
-        spacing_y,
-        callback,
-        userdata
-    )
-}
-
-unsafe fn ui_end_row(ui: *mut c_void) -> bool {
-    let vtable = VTABLE.unwrap();
-    (vtable.gui_ui_end_row)(ui)
-}
-
-unsafe fn ui_combo_menu(
-    ui: *mut c_void,
-    id: &str,
-    selected_index: &mut i32,
-    items: &[&str],
-    search_term: Option<&mut [u8]>
-) -> bool {
-    let vtable = VTABLE.unwrap();
-    let id_cstr = CString::new(id).unwrap();
-
-    // Convert &[&str] into a *const *const c_char array.
-    let cstrs: Vec<CString> = items.iter().map(|s| CString::new(*s).unwrap()).collect();
-    let ptrs: Vec<*const c_char> = cstrs.iter().map(|c| c.as_ptr()).collect();
-
-    let (search_ptr, search_len) = match search_term {
-        Some(buf) => (buf.as_mut_ptr() as *mut c_char, buf.len()),
-        None => (std::ptr::null_mut(), 0),
     };
 
-    (vtable.gui_ui_combo_menu)(
-        ui,
-        id_cstr.as_ptr(),
-        selected_index as *mut i32,
-        ptrs.as_ptr(),
-        ptrs.len(),
-        search_ptr,
-        search_len
-    )
-}
-
-```
-
-#### Notifications
-
-```rust
-unsafe fn show_notification(message: &str) -> bool {
-    let vtable = VTABLE.unwrap();
-    let msg_cstr = CString::new(message).unwrap();
-    (vtable.gui_show_notification)(msg_cstr.as_ptr())
-}
-```
-
-#### Menu dimensions
-
-Plugins can read and override the width of the main Hachimi menu. This is useful when your section renders wide widgets that would otherwise force the menu to expand beyond its intended width, for example, when content is not wrapped or given an explicit margin.
-
-```rust
-unsafe fn get_menu_width() -> f32 {
-    let vtable = VTABLE.unwrap();
-    (vtable.gui_get_menu_width)()
-}
-
-unsafe fn set_menu_width(width: f32) {
-    let vtable = VTABLE.unwrap();
-    (vtable.gui_set_menu_width)(width);
-}
-```
-
-::: warning
-`gui_set_menu_width` changes the menu width globally, every plugin's section,
-not just yours. The plugin API does not expose a wrapping layout helper, so if
-your content is too wide, prefer restructuring it with `gui_ui_grid` and
-`gui_ui_end_row` rather than expanding the menu.
-:::
-
-#### Windows (api v3+)
-
-Plugins can create and manage their own standalone GUI windows. Each window has a scrollable contents area and an optional fixed bottom area.
-
-```rust
-use std::sync::atomic::AtomicI32;
-
-static MY_WINDOW_ID: std::sync::Mutex<i32> = std::sync::Mutex::new(-1);
-static MY_COUNTER: AtomicI32 = AtomicI32::new(0);
-
-type WindowCallback = extern "C" fn(ui: *mut c_void, userdata: *mut c_void);
-
-// Get a unique window ID, call this once per window you want to create
-unsafe fn new_window_id() -> i32 {
-    let vtable = VTABLE.unwrap();
-    (vtable.gui_new_window_id)()
-}
-
-// Show a window with the given ID, title, and callbacks
-unsafe fn show_window(
-    id: i32,
-    title: &str,
-    contents_callback: Option<WindowCallback>,
-    bottom_callback: Option<WindowCallback>,
-    userdata: *mut c_void
-) -> bool {
-    let vtable = VTABLE.unwrap();
-    let title_cstr = CString::new(title).unwrap();
-    (vtable.gui_show_window)(
-        id,
-        title_cstr.as_ptr(),
-        contents_callback,
-        bottom_callback,
-        userdata
-    )
-}
-
-// Close a window by its ID
-unsafe fn close_window(id: i32) {
-    let vtable = VTABLE.unwrap();
-    (vtable.gui_close_window)(id)
-}
-
-// Example: open a window from a menu item callback
-extern "C" fn on_open_window_click(_userdata: *mut c_void) {
-    unsafe {
-        let mut id_guard = MY_WINDOW_ID.lock().unwrap();
-
-        // If window is already open, close it first
-        if *id_guard >= 0 {
-            close_window(*id_guard);
-        }
-
-        let id = new_window_id();
-        *id_guard = id;
-
-        show_window(
-            id,
-            "My Plugin Window",
-            Some(on_window_contents),
-            Some(on_window_bottom),
-            &MY_COUNTER as *const _ as *mut c_void,
-        );
-    }
-}
-
-// Contents callback, rendered inside a scrollable area
-extern "C" fn on_window_contents(ui: *mut c_void, userdata: *mut c_void) {
-    unsafe {
-        let vtable = VTABLE.unwrap();
-
-        let heading = CString::new("My Window").unwrap();
-        (vtable.gui_ui_heading)(ui, heading.as_ptr());
-        (vtable.gui_ui_separator)(ui);
-
-        // Read counter from userdata
-        let counter = {
-            let counter_ptr = userdata as *const AtomicI32;
-            (*counter_ptr).load(std::sync::atomic::Ordering::Relaxed)
-        };
-        let counter_text = CString::new(format!("Counter: {}", counter)).unwrap();
-        (vtable.gui_ui_label)(ui, counter_text.as_ptr());
-    }
-}
-
-// Bottom callback, rendered in a fixed area below the scrollable contents
-extern "C" fn on_window_bottom(ui: *mut c_void, userdata: *mut c_void) {
-    unsafe {
-        let vtable = VTABLE.unwrap();
-        (vtable.gui_ui_separator)(ui);
-
-        let btn_text = CString::new("Increment").unwrap();
-        if (vtable.gui_ui_button)(ui, btn_text.as_ptr()) {
-            let counter_ptr = userdata as *const AtomicI32;
-            (*counter_ptr).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-
-        let close_text = CString::new("Close").unwrap();
-        if (vtable.gui_ui_button)(ui, close_text.as_ptr()) {
-            let id_guard = MY_WINDOW_ID.lock().unwrap();
-            close_window(*id_guard);
-        }
-    }
-}
-```
-
-::: warning
-Window IDs must be unique across all plugins. Always use `gui_new_window_id()` to obtain a non-colliding ID instead of hardcoding your own.
-:::
-
-### Lifecycle callbacks (api v3+)
-
-Plugins can register callbacks that fire at specific points in the host's
-lifecycle. Both callbacks accept a `userdata` pointer that is forwarded
-verbatim when the host invokes them.
-
-#### Game initialized
-
-Fires once after the IL2CPP runtime and the game's managed assemblies are
-fully initialized. This is the safest place to resolve classes, hook methods,
-or interact with managed state.
-
-```rust
-type GameInitializedCallback = unsafe extern "C" fn(userdata: *mut c_void);
-
-unsafe extern "C" fn on_game_initialized(_userdata: *mut c_void) {
-    // Safe to call il2cpp_get_class / hook game functions here.
-    log_info("MyPlugin", "Game initialized");
-}
-
-unsafe fn register_on_game_initialized(callback: GameInitializedCallback) -> bool {
-    let vtable = VTABLE.unwrap();
-    (vtable.hachimi_register_on_game_initialized)(Some(callback), std::ptr::null_mut())
-}
-```
-
-#### Present callback (Windows only)
-
-Fires on every frame, right before the swapchain is presented. Use this to
-render overlays via your own graphics backend, drive animations, or sample
-per-frame state. On non-Windows hosts the call is a no-op and returns `false`.
-
-```rust
-type PresentCallback =
-    unsafe extern "C" fn(swapchain: *mut c_void, userdata: *mut c_void);
-
-unsafe extern "C" fn on_present(_swapchain: *mut c_void, _userdata: *mut c_void) {
-    // Called every frame on Windows. Keep this fast.
-}
-
-unsafe fn register_present_callback(callback: PresentCallback) -> bool {
-    let vtable = VTABLE.unwrap();
-    (vtable.hachimi_register_present_callback)(Some(callback), std::ptr::null_mut())
-}
-```
-
-::: warning
-`hachimi_register_present_callback` is only available on Windows builds. On
-Android it always returns `false`. Guard any platform-specific rendering code
-behind a `#[cfg(target_os = "windows")]` block to avoid dead code on other
-targets.
-:::
-
-### Paths and directories (api v3+)
-
-Hachimi exposes two path helpers so plugins can locate game data and Hachimi's
-own data directory without hardcoding platform-specific paths.
-
-```rust
-use std::ffi::CStr;
-
-unsafe fn get_base_dir() -> &'static str {
-    let vtable = VTABLE.unwrap();
-    let ptr = (vtable.hachimi_get_base_dir)();
-    if ptr.is_null() {
-        return "";
-    }
-    CStr::from_ptr(ptr).to_str().unwrap_or("")
-}
-
-unsafe fn get_data_path() -> &'static str {
-    let vtable = VTABLE.unwrap();
-    let ptr = (vtable.hachimi_get_data_path)();
-    if ptr.is_null() {
-        return "";
-    }
-    CStr::from_ptr(ptr).to_str().unwrap_or("")
-}
-```
-
-- `hachimi_get_base_dir` returns the directory Hachimi uses for its own data
-  (config, translation repo data, ...). Use this to locate shared assets or to persist
-  plugin state next to the rest of Hachimi's data.
-- `hachimi_get_data_path` returns the directory the game stores its data in.
-
-Both pointers are owned by the host and remain valid for the lifetime of the
-process, so they are safe to cache in a `static` after the first call.
-
-### Android dex loading (api v2+)
-
-Load and execute Java/Kotlin code on Android:
-
-```rust
-unsafe fn load_dex(dex_data: &[u8], class_name: &str) -> u64 {
-    let vtable = VTABLE.unwrap();
-    let class_cstr = CString::new(class_name).unwrap();
-    (vtable.android_dex_load)(
-        dex_data.as_ptr(),
-        dex_data.len(),
-        class_cstr.as_ptr()
-    )
-}
-
-unsafe fn dex_call_static_noargs(handle: u64, method: &str, signature: &str) -> bool {
-    let vtable = VTABLE.unwrap();
-    let method_cstr = CString::new(method).unwrap();
-    let sig_cstr = CString::new(signature).unwrap();
-    (vtable.android_dex_call_static_noargs)(
-        handle,
-        method_cstr.as_ptr(),
-        sig_cstr.as_ptr()
-    )
-}
-
-unsafe fn dex_call_static_string(
-    handle: u64,
-    method: &str,
-    signature: &str,
-    arg: &str
-) -> bool {
-    let vtable = VTABLE.unwrap();
-    let method_cstr = CString::new(method).unwrap();
-    let sig_cstr = CString::new(signature).unwrap();
-    let arg_cstr = CString::new(arg).unwrap();
-    (vtable.android_dex_call_static_string)(
-        handle,
-        method_cstr.as_ptr(),
-        sig_cstr.as_ptr(),
-        arg_cstr.as_ptr()
-    )
-}
-
-unsafe fn unload_dex(handle: u64) -> bool {
-    let vtable = VTABLE.unwrap();
-    (vtable.android_dex_unload)(handle)
-}
-```
-
-#### Java example (DEX side)
-
-Your Java/Kotlin class must expose **static** methods that match the signatures you call from Rust.
-This is a minimal Java example you can compile into a DEX and load with the helpers above:
-
-```java
-package dev.hachimi;
-
-import android.util.Log;
-
-public class DexExample {
-        private static final String TAG = "HachimiDexExample";
-
-        public static void hello() {
-                Log.i(TAG, "Hello from DEX");
-        }
-
-        public static void setVisibleString(String value) {
-                Log.i(TAG, "setVisibleString: " + value);
-        }
-}
-```
-
-When loading, use the fully-qualified class name:
-
-- `class_name`: `"dev.hachimi.DexExample"`
-- `hello()` signature: `"()V"`
-- `setVisibleString(String)` signature: `"(Ljava/lang/String;)V"`
-
-#### Build the DEX
-
-```bash
-ANDROID_JAR=~/Android/Sdk/platforms/android-34/android.jar
-
-rm -rf /tmp/hachimi_dex
-mkdir -p /tmp/hachimi_dex/classes
-
-javac -source 1.8 -target 1.8 \
-    -classpath "$ANDROID_JAR" \
-    -d /tmp/hachimi_dex/classes \
-    java/DexExample.java
-
-jar cf /tmp/hachimi_dex/classes.jar -C /tmp/hachimi_dex/classes .
-
-d8 --lib "$ANDROID_JAR" \
-    --output /tmp/hachimi_dex/out \
-    /tmp/hachimi_dex/classes.jar
-
-cp /tmp/hachimi_dex/out/classes.dex assets/dex_example.dex
-```
-
-Then load it from Rust:
-
-```rust
-let dex_bytes = include_bytes!("../assets/dex_example.dex");
-let handle = load_dex(dex_bytes, "dev.hachimi.DexExample");
-dex_call_static_noargs(handle, "hello", "()V");
-dex_call_static_string(handle, "setVisibleString", "(Ljava/lang/String;)V", "true");
-```
-
-## Complete example plugin (v2)
-
-Here's a complete working example:
-
-```rust
-use std::ffi::{c_char, c_void, CString};
-use std::sync::Once;
-
-#[repr(i32)]
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub enum InitResult {
-    Error = 0,
-    Ok = 1,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct Vtable {
-    pub hachimi_instance: unsafe extern "C" fn() -> *const c_void,
-    pub hachimi_get_interceptor: unsafe extern "C" fn(this: *const c_void) -> *const c_void,
-
-    pub interceptor_hook: unsafe extern "C" fn(
-        this: *const c_void,
-        orig_addr: *mut c_void,
-        hook_addr: *mut c_void,
-    ) -> *mut c_void,
-    pub interceptor_hook_vtable: unsafe extern "C" fn(
-        this: *const c_void,
-        vtable: *mut *mut c_void,
-        vtable_index: usize,
-        hook_addr: *mut c_void,
-    ) -> *mut c_void,
-    pub interceptor_get_trampoline_addr:
-        unsafe extern "C" fn(this: *const c_void, hook_addr: *mut c_void) -> *mut c_void,
-    pub interceptor_unhook:
-        unsafe extern "C" fn(this: *const c_void, hook_addr: *mut c_void) -> *mut c_void,
-
-    pub il2cpp_resolve_symbol: unsafe extern "C" fn(name: *const c_char) -> *mut c_void,
-    pub il2cpp_get_assembly_image:
-        unsafe extern "C" fn(assembly_name: *const c_char) -> *const c_void,
-    pub il2cpp_get_class: unsafe extern "C" fn(
-        image: *const c_void,
-        namespace: *const c_char,
-        class_name: *const c_char,
-    ) -> *mut c_void,
-    pub il2cpp_get_method: unsafe extern "C" fn(
-        class: *mut c_void,
-        name: *const c_char,
-        args_count: i32,
-    ) -> *const c_void,
-    pub il2cpp_get_method_overload: unsafe extern "C" fn(
-        class: *mut c_void,
-        name: *const c_char,
-        params: *const c_void,
-        param_count: usize,
-    ) -> *const c_void,
-    pub il2cpp_get_method_addr: unsafe extern "C" fn(
-        class: *mut c_void,
-        name: *const c_char,
-        args_count: i32,
-    ) -> *mut c_void,
-    pub il2cpp_get_method_overload_addr: unsafe extern "C" fn(
-        class: *mut c_void,
-        name: *const c_char,
-        params: *const c_void,
-        param_count: usize,
-    ) -> *mut c_void,
-    pub il2cpp_get_method_cached: unsafe extern "C" fn(
-        class: *mut c_void,
-        name: *const c_char,
-        args_count: i32,
-    ) -> *const c_void,
-    pub il2cpp_get_method_addr_cached: unsafe extern "C" fn(
-        class: *mut c_void,
-        name: *const c_char,
-        args_count: i32,
-    ) -> *mut c_void,
-    pub il2cpp_find_nested_class:
-        unsafe extern "C" fn(class: *mut c_void, name: *const c_char) -> *mut c_void,
-    pub il2cpp_resolve_icall:
-        unsafe extern "C" fn(name: *const c_char) -> *mut c_void,
-    pub il2cpp_class_get_methods:
-        unsafe extern "C" fn(klass: *mut c_void, iter: *mut *mut c_void) -> *const c_void,
-    pub il2cpp_get_field_from_name:
-        unsafe extern "C" fn(class: *mut c_void, name: *const c_char) -> *mut c_void,
-    pub il2cpp_get_field_value: unsafe extern "C" fn(
-        obj: *mut c_void,
-        field: *mut c_void,
-        out_value: *mut c_void,
-    ),
-    pub il2cpp_set_field_value: unsafe extern "C" fn(
-        obj: *mut c_void,
-        field: *mut c_void,
-        value: *const c_void,
-    ),
-    pub il2cpp_get_static_field_value:
-        unsafe extern "C" fn(field: *mut c_void, out_value: *mut c_void),
-    pub il2cpp_set_static_field_value:
-        unsafe extern "C" fn(field: *mut c_void, value: *const c_void),
-    pub il2cpp_object_new: unsafe extern "C" fn(klass: *const c_void) -> *mut c_void,
-    pub il2cpp_unbox: unsafe extern "C" fn(obj: *mut c_void) -> *mut c_void,
-    pub il2cpp_get_main_thread: unsafe extern "C" fn() -> *mut c_void,
-    pub il2cpp_get_attached_threads:
-        unsafe extern "C" fn(out_size: *mut usize) -> *mut *mut c_void,
-    pub il2cpp_schedule_on_thread:
-        unsafe extern "C" fn(thread: *mut c_void, callback: unsafe extern "C" fn()),
-    pub il2cpp_create_array:
-        unsafe extern "C" fn(element_type: *mut c_void, length: usize) -> *mut c_void,
-    pub il2cpp_get_singleton_like_instance:
-        unsafe extern "C" fn(class: *mut c_void) -> *mut c_void,
-
-    pub log: unsafe extern "C" fn(level: i32, target: *const c_char, message: *const c_char),
-    pub gui_register_menu_item: unsafe extern "C" fn(
-        label: *const c_char,
-        callback: Option<extern "C" fn(*mut c_void)>,
-        userdata: *mut c_void,
-    ) -> bool,
-    pub gui_register_menu_section: unsafe extern "C" fn(
-        callback: Option<extern "C" fn(*mut c_void, *mut c_void)>,
-        userdata: *mut c_void,
-    ) -> bool,
-    pub gui_show_notification: unsafe extern "C" fn(message: *const c_char) -> bool,
-    pub gui_ui_heading: unsafe extern "C" fn(ui: *mut c_void, text: *const c_char) -> bool,
-    pub gui_ui_label: unsafe extern "C" fn(ui: *mut c_void, text: *const c_char) -> bool,
-    pub gui_ui_small: unsafe extern "C" fn(ui: *mut c_void, text: *const c_char) -> bool,
-    pub gui_ui_separator: unsafe extern "C" fn(ui: *mut c_void) -> bool,
-    pub gui_ui_button: unsafe extern "C" fn(ui: *mut c_void, text: *const c_char) -> bool,
-    pub gui_ui_small_button: unsafe extern "C" fn(ui: *mut c_void, text: *const c_char) -> bool,
-    pub gui_ui_checkbox:
-        unsafe extern "C" fn(ui: *mut c_void, text: *const c_char, value: *mut bool) -> bool,
-    pub gui_ui_text_edit_singleline: unsafe extern "C" fn(
-        ui: *mut c_void,
-        buffer: *mut c_char,
-        buffer_len: usize,
-    ) -> bool,
-    pub gui_ui_horizontal: unsafe extern "C" fn(
-        ui: *mut c_void,
-        callback: Option<extern "C" fn(*mut c_void, *mut c_void)>,
-        userdata: *mut c_void,
-    ) -> bool,
-    pub gui_ui_grid: unsafe extern "C" fn(
-        ui: *mut c_void,
-        id: *const c_char,
-        columns: usize,
-        spacing_x: f32,
-        spacing_y: f32,
-        callback: Option<extern "C" fn(*mut c_void, *mut c_void)>,
-        userdata: *mut c_void,
-    ) -> bool,
-    pub gui_ui_end_row: unsafe extern "C" fn(ui: *mut c_void) -> bool,
-    pub gui_ui_colored_label: unsafe extern "C" fn(
-        ui: *mut c_void,
-        r: u8,
-        g: u8,
-        b: u8,
-        a: u8,
-        text: *const c_char,
-    ) -> bool,
-    pub gui_register_menu_item_icon: unsafe extern "C" fn(
-        label: *const c_char,
-        icon_uri: *const c_char,
-        icon_ptr: *const u8,
-        icon_len: usize,
-    ) -> bool,
-    pub gui_register_menu_section_with_icon: unsafe extern "C" fn(
-        title: *const c_char,
-        icon_uri: *const c_char,
-        icon_ptr: *const u8,
-        icon_len: usize,
-        callback: Option<extern "C" fn(*mut c_void, *mut c_void)>,
-        userdata: *mut c_void,
-    ) -> bool,
-    // Window management (api v3+)
-    pub gui_new_window_id: unsafe extern "C" fn() -> i32,
-    pub gui_show_window: unsafe extern "C" fn(
-        id: i32,
-        title: *const c_char,
-        contents_callback: Option<extern "C" fn(*mut c_void, *mut c_void)>,
-        bottom_callback: Option<extern "C" fn(*mut c_void, *mut c_void)>,
-        userdata: *mut c_void,
-    ) -> bool,
-    pub gui_close_window: unsafe extern "C" fn(id: i32),
-
-    pub android_dex_load: unsafe extern "C" fn(
-        dex_ptr: *const u8,
-        dex_len: usize,
-        class_name: *const c_char,
-    ) -> u64,
-    pub android_dex_unload: unsafe extern "C" fn(handle: u64) -> bool,
-    pub android_dex_call_static_noargs:
-        unsafe extern "C" fn(handle: u64, method: *const c_char, sig: *const c_char) -> bool,
-    pub android_dex_call_static_string: unsafe extern "C" fn(
-        handle: u64,
-        method: *const c_char,
-        sig: *const c_char,
-        arg: *const c_char,
-    ) -> bool,
-    pub il2cpp_runtime_object_init:
-        unsafe extern "C" fn(object: *mut c_void),
-    pub il2cpp_string_new:
-        unsafe extern "C" fn(text: *const c_char) -> *mut c_void,
-    pub il2cpp_string_chars:
-        unsafe extern "C" fn(s: *mut c_void) -> *mut u16,
-    pub il2cpp_string_length:
-        unsafe extern "C" fn(s: *mut c_void) -> i32,
-    pub gui_ui_combo_menu: unsafe extern "C" fn(
-        ui: *mut c_void,
-        id: *const c_char,
-        selected_index: *mut i32,
-        items: *const *const c_char,
-        item_count: usize,
-        search_term: *mut c_char,
-        search_term_len: usize,
-    ) -> bool,
-    pub hachimi_register_on_game_initialized: unsafe extern "C" fn(
-        callback: Option<unsafe extern "C" fn(*mut c_void)>,
-        userdata: *mut c_void,
-    ) -> bool,
-    pub hachimi_register_present_callback: unsafe extern "C" fn(
-        callback: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
-        userdata: *mut c_void,
-    ) -> bool,
-    pub gui_get_menu_width: unsafe extern "C" fn() -> f32,
-    pub gui_set_menu_width: unsafe extern "C" fn(width: f32),
-    pub hachimi_get_base_dir: unsafe extern "C" fn() -> *const c_char,
-    pub hachimi_get_data_path: unsafe extern "C" fn() -> *const c_char,
-}
-
-static INIT: Once = Once::new();
-static mut VTABLE_PTR: *const Vtable = std::ptr::null();
-static mut API_VERSION: i32 = 0;
-
-extern "C" fn on_menu_click(_userdata: *mut c_void) {
-    unsafe {
-        let vtable = VTABLE_PTR.as_ref();
-        if let Some(vtable) = vtable {
-            let message = CString::new("Hello from the example plugin!").unwrap();
-            (vtable.gui_show_notification)(message.as_ptr());
-        }
-    }
-}
-
-extern "C" fn on_menu_section(ui: *mut c_void, _userdata: *mut c_void) {
-    unsafe {
-        let vtable = VTABLE_PTR.as_ref();
-        if let Some(vtable) = vtable {
-            let heading = CString::new("Example Plugin").unwrap();
-            (vtable.gui_ui_heading)(ui, heading.as_ptr());
-            (vtable.gui_ui_separator)(ui);
-            let label = CString::new("This section is rendered by the plugin.").unwrap();
-            (vtable.gui_ui_label)(ui, label.as_ptr());
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn hachimi_init(vtable: *const Vtable, version: i32) -> InitResult {
-    if vtable.is_null() || version < 2 {
+    if API.set(api).is_err() {
         return InitResult::Error;
     }
 
-    unsafe {
-        VTABLE_PTR = vtable;
-        API_VERSION = version;
+    if let Some(api) = API.get() {
+        unsafe {
+            (api.log)(3, c"MyPlugin".as_ptr(), c"Initialized".as_ptr());
+            (api.gui_register_menu_item)(
+                c"Say Hello".as_ptr(),
+                Some(on_ping_clicked),
+                ptr::null_mut(),
+            );
+        }
     }
-
-    INIT.call_once(|| unsafe {
-        let vtable = &*vtable;
-        let title = CString::new("Example Plugin").unwrap();
-        (vtable.gui_register_menu_item)(title.as_ptr(), Some(on_menu_click), std::ptr::null_mut());
-        (vtable.gui_register_menu_section)(Some(on_menu_section), std::ptr::null_mut());
-    });
 
     InitResult::Ok
 }
 ```
 
-## Best practices
+::: tip What `c"..."` strings do
+Prefixing a string with `c` (such as `c"Say Hello"`) creates a null-terminated C string at compile time. Passing `.as_ptr()` hands Hachimi a valid pointer with zero runtime allocation.
+:::
 
-1. **Version Checking**: Always check the API version in `hachimi_init`
-1. **Error Handling**: Return `InitResult::Error` if initialization fails
-1. **Logging**: Use the logging API for debugging and user feedback
+### 5. Build and install
 
-## Hooking and il2cpp examples
+Compile your plugin for Windows, Android, or both.
 
-### Hooking game functions
+#### Windows (`x86_64`)
 
-Example of hooking a game function:
+**Building on Windows (PowerShell):**
 
-```rust
-type UpdateFunc = unsafe extern "C" fn(*mut c_void);
+With the MSVC C++ Build Tools from [Prerequisites](#prerequisites) installed, add the Windows target once and build in release mode:
 
-unsafe extern "C" fn my_update_hook(this: *mut c_void) {
-    if let Some(vtable) = VTABLE {
-        let (_, interceptor) = get_hachimi_and_interceptor();
+```powershell
+rustup target add x86_64-pc-windows-msvc
+cargo build --release --target x86_64-pc-windows-msvc
+# Output: target\x86_64-pc-windows-msvc\release\hachimi_myplugin.dll
+```
 
-        // Get original function
-        let trampoline = (vtable.interceptor_get_trampoline_addr)(
-            interceptor,
-            my_update_hook as *mut c_void
-        );
-        let original: UpdateFunc = std::mem::transmute(trampoline);
+**Building on Linux (cross-compiling with `cargo-xwin`):**
 
-        // Do something before
-        let tag = CString::new("MyPlugin").unwrap();
-        let msg = CString::new("Update called").unwrap();
-        (vtable.log)(4, tag.as_ptr(), msg.as_ptr());
+On Linux, [`cargo-xwin`](https://github.com/rust-cross/cargo-xwin) downloads the Microsoft CRT and Windows SDK headers automatically and links the `.dll` using Clang and LLD.
 
-        // Call original
-        original(this);
+1. Install Clang, LLD, and LLVM once:
+   - **Ubuntu / Debian:** `sudo apt update && sudo apt install clang lld llvm`
+   - **Arch Linux:** `sudo pacman -S clang lld llvm`
+   - **Fedora:** `sudo dnf install clang lld llvm`
 
-        // Do something after
-    }
+1. Install `cargo-xwin` and add the Windows target once:
+
+   ```bash
+   cargo install cargo-xwin
+   rustup target add x86_64-pc-windows-msvc
+   ```
+
+1. Build the `.dll`, or save a reusable `build-windows.sh` script in your plugin root:
+
+   ```bash
+   #!/usr/bin/env bash
+   set -e
+
+   cargo xwin build --release --target x86_64-pc-windows-msvc
+   ```
+
+   Make the script executable once and run it. The first run downloads and caches the Windows SDK files before compiling:
+
+   ```bash
+   chmod +x build-windows.sh
+   ./build-windows.sh
+   # Output: target/x86_64-pc-windows-msvc/release/hachimi_myplugin.dll
+   ```
+
+#### Android (`aarch64`)
+
+Rust compiles your code to ARM64 instructions, then calls a native linker to assemble the `.so` file. Because your PC's default linker targets desktop apps, Android builds use the **Android NDK** (`clang` and `llvm-ar`) instead.
+
+1. Open Android Studio's SDK Manager using [Install the Android SDK with Android Studio](android-dex#install-the-android-sdk-with-android-studio). In the **SDK Tools** tab, check **NDK (Side by side)** and click **Apply**.
+1. Add Rust's Android target once:
+
+   ```bash
+   rustup target add aarch64-linux-android
+   ```
+
+1. Find your NDK version folder and set `ANDROID_NDK_ROOT` permanently. Android Studio does not set `ANDROID_NDK_ROOT` for you. List the `ndk` folder first, then replace `<version>` below with the exact folder name (such as `27.2.12479018`):
+
+   **Linux (bash):**
+
+   ```bash
+   ls ~/Android/Sdk/ndk
+   echo 'export ANDROID_NDK_ROOT="$HOME/Android/Sdk/ndk/<version>"' >> ~/.bashrc
+   source ~/.bashrc
+   echo "$ANDROID_NDK_ROOT"
+   ```
+
+   If you use Zsh instead of Bash, append the line to `~/.zshrc` and run `source ~/.zshrc`.
+
+   **Windows (PowerShell):**
+
+   ```powershell
+   Get-ChildItem "$env:LOCALAPPDATA\Android\Sdk\ndk"
+   [Environment]::SetEnvironmentVariable(
+       "ANDROID_NDK_ROOT",
+       "$env:LOCALAPPDATA\Android\Sdk\ndk\<version>",
+       "User"
+   )
+   ```
+
+   Close and reopen PowerShell so the new variable loads, then verify with `echo $env:ANDROID_NDK_ROOT`.
+
+1. Save a reusable build script in your plugin root so you do not have to retype the compiler variables every time you rebuild.
+
+**Linux (`build-android.sh`):**
+
+```bash
+#!/usr/bin/env bash
+set -e
+
+if [[ -z "$ANDROID_NDK_ROOT" ]]; then
+    echo "Error: ANDROID_NDK_ROOT is not set (e.g., export ANDROID_NDK_ROOT=\"$HOME/Android/Sdk/ndk/<version>\")"
+    exit 1
+fi
+
+API_LEVEL="24"
+TARGET="aarch64-linux-android"
+TOOLCHAIN_DIR="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64"
+CLANG="$TOOLCHAIN_DIR/bin/${TARGET}${API_LEVEL}-clang"
+
+if [[ ! -x "$CLANG" ]]; then
+    echo "Error: NDK clang not found at $CLANG. Check ANDROID_NDK_ROOT."
+    exit 1
+fi
+
+export CC_aarch64_linux_android="$CLANG"
+export CXX_aarch64_linux_android="$TOOLCHAIN_DIR/bin/${TARGET}${API_LEVEL}-clang++"
+export AR_aarch64_linux_android="$TOOLCHAIN_DIR/bin/llvm-ar"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CLANG"
+export BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$TOOLCHAIN_DIR/sysroot"
+export RUSTFLAGS="-C link-arg=-static-libstdc++"
+
+cargo build --target="$TARGET" --release
+```
+
+Make the script executable once and run it:
+
+```bash
+chmod +x build-android.sh
+./build-android.sh
+# Output: target/aarch64-linux-android/release/libhachimi_myplugin.so
+```
+
+**Windows (`build-android.ps1`):**
+
+```powershell
+$ErrorActionPreference = "Stop"
+
+if (-not $env:ANDROID_NDK_ROOT) {
+    Write-Error 'ANDROID_NDK_ROOT is not set. Set it in Step 3 and reopen PowerShell.'
+    exit 1
 }
 
-// In hachimi_init (real example used in Hachimi):
-// UnityEngine.Texture2D.ReadPixels (args = 3)
-unsafe {
-    let vtable = VTABLE.unwrap();
-    let (_, interceptor) = get_hachimi_and_interceptor();
+$ApiLevel = "24"
+$Target = "aarch64-linux-android"
+$Toolchain = "$env:ANDROID_NDK_ROOT\toolchains\llvm\prebuilt\windows-x86_64"
+$Clang = "$Toolchain\bin\${Target}${ApiLevel}-clang.cmd"
 
-    let image_name = CString::new("UnityEngine.CoreModule").unwrap();
-    let image = (vtable.il2cpp_get_assembly_image)(image_name.as_ptr());
-    let namespace = CString::new("UnityEngine").unwrap();
-    let class_name = CString::new("Texture2D").unwrap();
-    let klass = (vtable.il2cpp_get_class)(image, namespace.as_ptr(), class_name.as_ptr());
+if (-not (Test-Path $Clang)) {
+    Write-Error "NDK clang not found at $Clang. Check ANDROID_NDK_ROOT."
+    exit 1
+}
 
-    let method_name = CString::new("ReadPixels").unwrap();
-    let readpixels_addr = (vtable.il2cpp_get_method_addr)(klass, method_name.as_ptr(), 3);
+$env:CC_aarch64_linux_android = $Clang
+$env:CXX_aarch64_linux_android = "$Toolchain\bin\${Target}${ApiLevel}-clang++.cmd"
+$env:AR_aarch64_linux_android = "$Toolchain\bin\llvm-ar.exe"
+$env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = $Clang
+$env:BINDGEN_EXTRA_CLANG_ARGS = "--sysroot=$Toolchain\sysroot"
+$env:RUSTFLAGS = "-C link-arg=-static-libstdc++"
 
-    (vtable.interceptor_hook)(
-        interceptor,
-        readpixels_addr,
-        my_update_hook as *mut c_void
-    );
+cargo build --target=$Target --release
+```
+
+Run the script in PowerShell (using `-ExecutionPolicy Bypass` avoids the default Windows script block):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build-android.ps1
+# Output: target\aarch64-linux-android\release\libhachimi_myplugin.so
+```
+
+##### Build script variables
+
+| Variable | What it configures |
+| :--- | :--- |
+| `ANDROID_NDK_ROOT` | Path to your installed NDK version folder |
+| `CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER` | Uses the NDK's ARM64 `clang` (targeting Android API 24 / Android 7.0+) to link the final `.so` |
+| `CC_aarch64_linux_android` / `CXX_aarch64_linux_android` | C and C++ compilers for crates that compile native C/C++ code |
+| `AR_aarch64_linux_android` | Archiver (`llvm-ar`) used when packing native static archives |
+| `BINDGEN_EXTRA_CLANG_ARGS` | Points `bindgen` to the NDK's Android system headers (`sysroot`) |
+| `RUSTFLAGS` | Links the C++ standard library statically (`-static-libstdc++`) so the plugin does not depend on a separate `libc++_shared.so` |
+
+::: tip Stripping debug symbols
+Setting `strip = true` under `[profile.release]` in `Cargo.toml` strips debug symbols automatically. If you ever build without `strip = true`, shrink the `.so` manually with `"$TOOLCHAIN_DIR/bin/llvm-strip" target/aarch64-linux-android/release/libhachimi_myplugin.so`.
+:::
+
+#### Install in Hachimi
+
+Follow [Installing plugins](installation) to add the `.dll` to `load_libraries` in `config.json` on Windows, or bundle the `.so` through UmaPatcher Edge on Android. Opening Hachimi's in-game menu displays a **Plugins** heading with your **Say Hello** button.
+
+## Safety rules
+
+Before building larger features, learn these seven rules. Because plugins share memory with the game, violating any of them can crash or freeze the process.
+
+### 1. Keep formatted strings alive until the call finishes
+
+Fixed strings written with `c"text"` live for the entire run of the game and allocate zero memory. Dynamic strings made with `CString::new(...)` are freed when dropped, so store the `CString` in a variable before calling `.as_ptr()`.
+
+```rust
+use std::ffi::{c_char, CString};
+
+type LogFn = unsafe extern "C" fn(level: i32, target: *const c_char, message: *const c_char);
+
+unsafe fn log_score(log: LogFn, score: i32) {
+    // Fixed string: zero allocation, always valid.
+    log(3, c"MyPlugin".as_ptr(), c"Updating score".as_ptr());
+
+    // Dynamic string: keep `msg` in a variable until `log` returns.
+    if let Ok(msg) = CString::new(format!("Score: {score}")) {
+        log(3, c"MyPlugin".as_ptr(), msg.as_ptr());
+    }
 }
 ```
 
-### Working with il2cpp objects
+### 2. Handle errors instead of calling `.unwrap()` in callbacks
+
+If a Rust panic escapes an `extern "C"` callback, the entire game exits immediately. Check `Option` and `Result` values with `if let`, `let ... else`, or `match` and return early instead of calling `.unwrap()`.
+
+### 3. Check pointers for `null` before passing them on
+
+Most `gui_ui_*` functions return `false` if a pointer is `null`. By contrast, [`log`](api-reference#log), `android_dex_call_static_*`, and most `il2cpp_*` lookups crash on a `null` pointer, so check `.is_null()` after every lookup before passing the pointer to the next call.
+
+### 4. Store text-input buffers outside local variables
+
+[`gui_ui_text_edit_singleline`](api-reference#guiuitexteditsingleline) identifies each input box by the memory address of `buffer` (`buffer as usize`). A local `[u8; 64]` on the stack moves every frame, so keep the buffer in a `static Mutex` or a `Box` state struct.
 
 ```rust
-unsafe fn example_il2cpp_usage() {
-    if let Some(vtable) = VTABLE {
-        // Get a class
-        let image_name = CString::new("UnityEngine.CoreModule").unwrap();
-        let image = (vtable.il2cpp_get_assembly_image)(image_name.as_ptr());
+use std::{
+    ffi::{c_char, c_void},
+    sync::Mutex,
+};
 
-        let namespace = CString::new("UnityEngine").unwrap();
-        let class_name = CString::new("Object").unwrap();
-        let klass = (vtable.il2cpp_get_class)(image, namespace.as_ptr(), class_name.as_ptr());
+type TextEditFn = unsafe extern "C" fn(*mut c_void, *mut c_char, usize) -> bool;
+static FILTER_BUF: Mutex<[u8; 64]> = Mutex::new([0; 64]);
 
-        if klass.is_null() {
-            return;
-        }
+unsafe fn draw_filter_input(ui: *mut c_void, text_edit: TextEditFn) -> bool {
+    let mut buf = FILTER_BUF.lock().unwrap_or_else(|e| e.into_inner());
+    text_edit(ui, buf.as_mut_ptr().cast::<c_char>(), buf.len())
+}
+```
 
-        // Example: get a singleton-like instance (if available)
-        let instance = (vtable.il2cpp_get_singleton_like_instance)(klass);
-        if instance.is_null() {
-            return;
-        }
+### 5. Share data across threads with atomics or poison-safe locks
 
-        // Example: instantiate a new object
-        let new_obj = object_new(klass);
+UI callbacks run on the graphics thread while hooked methods run on Unity threads. Use `AtomicBool` or `AtomicI32` for single flags or numbers, and a `Mutex` (which lets one thread access a struct at a time) for multi-field settings. If another thread ever panicked while holding a `Mutex`, Rust marks it poisoned, so call `unwrap_or_else(|e| e.into_inner())` instead of `.lock().unwrap()` to avoid crashing the game.
 
-        // Example: resolve a method address
-        let method_name = CString::new("get_name").unwrap();
-        let method_addr = (vtable.il2cpp_get_method_addr)(klass, method_name.as_ptr(), 0);
-        if method_addr.is_null() {
-            return;
-        }
+```rust
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
 
-        // Example: find a specific method overload by index
-        // This is useful when multiple methods have the same name
-        if let Some(method_info) = get_methods(klass).nth(2) {
-            // The first field of MethodInfo is the actual function pointer
-            let specific_addr = *(method_info as *const *mut c_void);
-        }
+static ENABLED: AtomicBool = AtomicBool::new(true);
+static LAST_TAG: Mutex<String> = Mutex::new(String::new());
 
-        // Cast method_addr to a function pointer if you intend to call it
+fn set_enabled(value: bool) {
+    ENABLED.store(value, Ordering::Relaxed);
+}
+
+fn is_enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
+fn set_last_tag(tag: &str) {
+    let mut guard = LAST_TAG.lock().unwrap_or_else(|e| e.into_inner());
+    guard.clear();
+    guard.push_str(tag);
+}
+```
+
+### 6. Register lifecycle callbacks once during `hachimi_init_v3`
+
+Hachimi holds an internal lock while calling [`hachimi_register_present_callback`](api-reference#hachimiregisterpresentcallback) and [`hachimi_register_on_game_initialized`](api-reference#hachimiregisterongameinitialized) callbacks. Calling the registration function again from inside its own callback freezes the game (deadlock). Register once during startup (guarded by `#[cfg(target_os = "windows")]` for present callbacks) and toggle behavior at runtime with an `AtomicBool`.
+
+### 7. Avoid heap allocations inside per-frame callbacks and hooks
+
+Menu sections, window callbacks, present callbacks, and hot IL2CPP hooks run dozens of times per second. Creating `String`, `Vec`, `Box`, or `CString::new` every frame adds allocator contention and frame stutter. Prefer `c"..."` literals, `Atomic*` flags, and cached trampoline pointers.
+
+## Troubleshooting
+
+**Plugin `.so` is ignored on Android**
+
+1. If `load_libraries` in `config.json` is empty, rename the file to match `libhachimi_*.so` (for example `libhachimi_myplugin.so`).
+1. Export `hachimi_init_v3` with `#[no_mangle] pub extern "C"`. If no init symbol is found, Hachimi logs `Library loaded but missing hachimi_init` and calls `dlclose`.
+
+**`get_api(c"gui_ui_slider_f32".as_ptr())` returns `null`**
+Either the host build predates that symbol, or the symbol name has a typo. Wrap optional symbols in `Option` (see [Migrating from API v2 to v3](api-reference#before-and-after)) instead of failing `hachimi_init_v3`.
+
+**Second [`interceptor_hook`](api-reference#interceptorhook) call does not hook the second game method**
+Hachimi identifies hooks by your function's address (`hook_addr`), so reusing one skips the second method. Write a separate `extern "C"` hook function for each target (see [Hooking an IL2CPP method](il2cpp-and-hooking#example-hooking-a-method-and-an-icall)).
+
+**[`gui_ui_text_edit_singleline`](api-reference#guiuitexteditsingleline) loses focus or ignores external buffer edits**
+Store the buffer in a `static` or heap `userdata` struct so `buffer as usize` stays fixed. See [Store text-input buffers outside local variables](#4-store-text-input-buffers-outside-local-variables). Avoid editing `buffer` externally after frame 1.
+
+**[`gui_ui_combo_menu`](api-reference#guiuicombomenu) search box clears after every keypress**
+Pass a persistent writable UTF-8 byte buffer as `search_term` with `search_term_len > 0` instead of `null` (see [`gui_ui_combo_menu`](api-reference#guiuicombomenu)).
+
+**[`hachimi_register_on_game_initialized`](api-reference#hachimiregisterongameinitialized) callback never runs**
+`GameSystem::on_game_initialized()` already ran before `hachimi_init_v3`. Install your initial IL2CPP hooks directly inside `hachimi_init_v3` (see [Startup order](#startup-order)).
+
+**Random crashes after formatting strings for [`log`](api-reference#log) or [`gui_show_notification`](api-reference#guishownotification)**
+Do not pass `CString::new(...).unwrap().as_ptr()` as a temporary expression. Bind the `CString` to a local variable first (see [Keep formatted strings alive until the call finishes](#1-keep-formatted-strings-alive-until-the-call-finishes)).
+
+**[`hachimi_register_present_callback`](api-reference#hachimiregisterpresentcallback) returns `false` on Android**
+Present callbacks hook Windows DirectX 11 `IDXGISwapChain::Present` and are compiled out on Android. Guard Windows code with `#[cfg(target_os = "windows")]` (see [Register lifecycle callbacks once](#6-register-lifecycle-callbacks-once-during-hachimiinitv3)).
+
+## Next steps
+
+Continue with the hands-on guides and reference pages below:
+
+- [Config and GUI](config-and-gui): persist plugin settings using host paths and build standalone windows with cleanup on close.
+- [IL2CPP and hooking](il2cpp-and-hooking): read C# fields and strings, hook IL2CPP methods and Unity icalls, and write `#[repr(C)]` structs.
+- [Android DEX bridge](android-dex): compile and invoke Java or Kotlin bytecode in memory on Android.
+- [API reference](api-reference): Hachimi Edge version compatibility, migrating from API v2 to v3, callback lifetimes, and the full `get_api` symbol reference.
+
+Each guide is written as a self-contained Rust module with an `init_*` function. Save it as a file such as `src/config.rs`, declare `mod config;` in `src/lib.rs`, mark its `init_*` function `pub`, and call it from `hachimi_init_v3`:
+
+```text
+// src/lib.rs
+mod config;
+
+#[no_mangle]
+pub extern "C" fn hachimi_init_v3(get_api: HachimiGetApiFn, version: i32) -> InitResult {
+    if version < 3 {
+        return InitResult::Error;
     }
+    unsafe { config::init_plugin_config(get_api); }
+    InitResult::Ok
 }
 ```
